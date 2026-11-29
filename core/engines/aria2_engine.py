@@ -182,7 +182,7 @@ def run_aria2_task(
         "16",
         "-k",
         "1M",
-        "--file-allocation=none",
+        "--file-allocation=trunc",
         "--disk-cache=64M",
         "--summary-interval=1",
         "--console-log-level=notice",
