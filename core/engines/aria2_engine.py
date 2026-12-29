@@ -2,8 +2,10 @@
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+from functools import lru_cache
 
 ARIA2_ERROR_CODES = {
     1: "发生未知错误",
@@ -39,6 +41,45 @@ ARIA2_ERROR_CODES = {
     31: "校验和 (Checksum) 不匹配",
     32: "校验和计算过程异常",
 }
+
+
+def _resolve_ca_bundle() -> str | None:
+    """获取可用的 PEM 根证书路径（优先使用 Python 环境自带的 certifi）"""
+    try:
+        import certifi
+
+        ca_path = certifi.where()
+        if ca_path and os.path.isfile(ca_path):
+            return ca_path
+    except ImportError:
+        pass
+
+    for candidate in (
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("REQUESTS_CA_BUNDLE"),
+        ssl.get_default_verify_paths().cafile,
+    ):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+@lru_cache(maxsize=8)
+def _supports_ca_certificate_option(aria2_bin: str) -> bool:
+    """检测 aria2c 是否基于 OpenSSL/GnuTLS 编译（WinTLS/AppleTLS 不支持 --ca-certificate）"""
+    try:
+        res = subprocess.run(
+            [aria2_bin, "-v"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        out = res.stdout or ""
+        return ("OpenSSL" in out) or ("GnuTLS" in out)
+    except Exception:
+        return False
 
 
 def _is_valid_executable(path):
@@ -160,6 +201,21 @@ def detect_aria2_path(custom_path=""):
     return None
 
 
+import logging
+from collections import deque
+
+logger = logging.getLogger(__name__)
+
+# ... 中间 ARIA2_ERROR_CODES、_is_valid_executable、detect_aria2_path 保持不变 ...
+
+
+def _mask_proxy(proxy: str | None) -> str:
+    """对可能包含账号密码的代理地址做脱敏处理"""
+    if not proxy:
+        return "None"
+    return re.sub(r"://([^:@]+):([^:@]+)@", r"://***:***@", proxy)
+
+
 def run_aria2_task(
     task,
     aria2_bin,
@@ -195,15 +251,43 @@ def run_aria2_task(
         file_name,
     ]
 
-    # 全局代理参数注入
     if proxy:
         cmd.append(f"--all-proxy={proxy}")
 
     cmd.append(final_url)
 
+    env_proxies = {
+        k: _mask_proxy(os.environ.get(k))
+        for k in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        )
+        if os.environ.get(k)
+    }
+    logger.info(
+        "启动 Aria2 任务: file=%s, bin=%s, dir=%s, proxy=%s, env_proxies=%s",
+        file_name,
+        aria2_bin,
+        target_dir,
+        _mask_proxy(proxy),
+        env_proxies or "None",
+    )
+
     try:
+        env = os.environ.copy()
+        ca_bundle = _resolve_ca_bundle()
+        if ca_bundle:
+            env.setdefault("SSL_CERT_FILE", ca_bundle)
+            if _supports_ca_certificate_option(aria2_bin):
+                cmd.append(f"--ca-certificate={ca_bundle}")
+            logger.debug("使用 CA 根证书: %s", ca_bundle)
         process = subprocess.Popen(
             cmd,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             encoding="utf-8",
@@ -216,11 +300,18 @@ def run_aria2_task(
         progress_regex = re.compile(
             r"\[#\w+\s+([\d\.]+\w+)/([\d\.]+\w+)\((\d+)%\).*?DL:([\d\.]+\w+)"
         )
+        output_logs = deque(maxlen=30)
 
         for line in iter(process.stdout.readline, ""):
             if task["cancel_flag"]:
+                logger.info("收到取消信号，终止 Aria2 进程: %s", file_name)
                 process.terminate()
                 break
+
+            clean_line = line.strip()
+            if clean_line:
+                output_logs.append(clean_line)
+                logger.debug("[aria2:%s] %s", file_name, clean_line)
 
             match = progress_regex.search(line)
             if match:
@@ -235,19 +326,44 @@ def run_aria2_task(
         if task["cancel_flag"]:
             task["status"] = "CANCELLED"
             task["speed"] = "0 B/s"
+            logger.info("Aria2 下载已取消: %s", file_name)
         elif return_code == 0:
             task["status"] = "COMPLETED"
             task["progress"] = 100.0
             task["speed"] = "0 B/s"
+            logger.info("Aria2 下载完成: %s", file_name)
             if callable(on_complete_callback):
                 on_complete_callback()
         else:
             task["status"] = "FAILED"
             task["speed"] = "0 B/s"
+
+            logs_snapshot = list(output_logs)
+            logger.error(
+                "Aria2 下载失败: file=%s, return_code=%s, bin=%s\n--- aria2 输出日志 ---\n%s",
+                file_name,
+                return_code,
+                aria2_bin,
+                "\n".join(logs_snapshot) if logs_snapshot else "(无输出)",
+            )
+
+            err_lines = [
+                l
+                for l in logs_snapshot
+                if "[ERROR]" in l or "Exception:" in l or "error" in l.lower()
+            ]
+            detail = (
+                err_lines[-1]
+                if err_lines
+                else (logs_snapshot[-1] if logs_snapshot else "")
+            )
             reason = ARIA2_ERROR_CODES.get(return_code, f"进程退出代码 {return_code}")
-            task["error_msg"] = f"下载失败: {reason}"
+            task["error_msg"] = f"下载失败: {reason}" + (
+                f" ({detail})" if detail else ""
+            )
 
     except (OSError, subprocess.SubprocessError) as e:
         task["status"] = "FAILED"
         task["speed"] = "0 B/s"
         task["error_msg"] = f"执行 aria2 失败: {e}"
+        logger.exception("执行 Aria2 子进程异常: file=%s, bin=%s", file_name, aria2_bin)
